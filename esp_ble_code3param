@@ -1,0 +1,173 @@
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include <Wire.h>
+#include <max32664.h>
+
+#define RESET_PIN 04
+#define MFIO_PIN 02
+#define RAWDATA_BUFFLEN 250
+
+max32664 MAX32664(RESET_PIN, MFIO_PIN, RAWDATA_BUFFLEN);
+
+BLECharacteristic* pCharacteristicBP = NULL;
+BLEService* pServiceBP = NULL;
+BLEAdvertising* pAdvertising;
+BLEServer* pServer; // Global server variable
+
+void mfioInterruptHndlr() {
+  // Handle the interrupt
+}
+
+void enableInterruptPin() {
+  attachInterrupt(digitalPinToInterrupt(MAX32664.mfioPin), mfioInterruptHndlr, FALLING);
+}
+
+void initializeBLEServices(BLEServer* pServer) {
+  pServiceBP = pServer->createService(BLEUUID((uint16_t)0x1810));
+  pCharacteristicBP = pServiceBP->createCharacteristic(
+    BLEUUID((uint16_t)0x2A35),
+    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCharacteristicBP->addDescriptor(new BLE2902());
+  pServiceBP->start();
+
+  pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(pServiceBP->getUUID());
+  pAdvertising->start();
+
+  Serial.println("Bluetooth®️ device active, waiting for connections...");
+}
+
+class MyServerCallbacks: public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer) {
+    pAdvertising->start();
+  }
+
+  void onDisconnect(BLEServer* pServer) {
+    pAdvertising->stop();
+    pAdvertising->start();
+    initializeBLEServices(pServer);
+  }
+};
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+  BLEDevice::init("BP_HR_IP");
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+
+  initializeBLEServices(pServer);
+
+  loadAlgomodeParameters();
+
+  int result = MAX32664.hubBegin();
+  if (result == CMD_SUCCESS) {
+    Serial.println("Sensorhub begin!");
+  } else {
+    while (1) {
+      Serial.println("Could not communicate with the sensor! Please make proper connections");
+      delay(2000);
+    }
+  }
+
+  bool ret = MAX32664.startBPTcalibration();
+  while (!ret) {
+    delay(10000);
+    Serial.println("Failed calibration, please restart");
+  }
+  delay(1000);
+  ret = MAX32664.configAlgoInEstimationMode();
+  while (!ret) {
+    ret = MAX32664.configAlgoInEstimationMode();
+    delay(10000);
+  }
+  Serial.println("Getting the device ready...");
+}
+
+uint16_t floatToSfloat(float value) {
+  uint8_t exponent = 0;
+  while (value < -1.0 || value > 1.0) {
+    value /= 10.0;
+    exponent++;
+  }
+  uint16_t mantissa = value * 1000.0;
+  return (exponent << 12) | (mantissa & 0x0FFF);
+}
+
+void loop() {
+  static long previousMillis = 0;
+  long currentMillis = millis();
+
+  if (currentMillis - previousMillis >= 2000) {
+    previousMillis = currentMillis;
+    uint8_t num_samples = MAX32664.readSamples();
+    float systolic = MAX32664.max32664Output.sys;
+    float diastolic = MAX32664.max32664Output.dia;
+    float heartRate = MAX32664.max32664Output.hr;
+    float spo2 = MAX32664.max32664Output.spo2;
+
+    Serial.println("sys: " + String(systolic));
+    Serial.println("dia: " + String(diastolic));
+    Serial.println("hr: " + String(heartRate));
+    Serial.println("spo2: " + String(spo2));
+
+    uint8_t bpMeasurement[17];
+    bpMeasurement[0] = 0b00111111;
+    uint16_t systolicSfloat = floatToSfloat(systolic);
+    bpMeasurement[1] = systolicSfloat & 0xFF;
+    bpMeasurement[2] = systolicSfloat >> 8;
+
+    uint16_t diastolicSfloat = floatToSfloat(diastolic);
+    bpMeasurement[3] = diastolicSfloat & 0xFF;
+    bpMeasurement[4] = diastolicSfloat >> 8;
+
+    uint16_t meanArterialPressureSfloat = floatToSfloat(100);
+    bpMeasurement[5] = meanArterialPressureSfloat & 0xFF;
+    bpMeasurement[6] = meanArterialPressureSfloat >> 8;
+
+    uint16_t heartRateSfloat = floatToSfloat(heartRate);
+    bpMeasurement[7] = heartRateSfloat & 0xFF;
+    bpMeasurement[8] = heartRateSfloat >> 8;
+
+    bpMeasurement[9] = 1; // Dummy user ID
+
+    bpMeasurement[10] = 0;
+    bpMeasurement[11] = 0;
+
+    uint16_t temperatureSfloat = floatToSfloat(44);
+    bpMeasurement[13] = temperatureSfloat & 0xFF;
+    bpMeasurement[14] = temperatureSfloat >> 8;
+
+    uint16_t spo2Sfloat = floatToSfloat(spo2);
+    bpMeasurement[15] = spo2Sfloat & 0xFF;
+    bpMeasurement[16] = spo2Sfloat >> 8;
+
+    if (pServer != nullptr && pServer->getConnectedCount() > 0) {
+      pCharacteristicBP->setValue(bpMeasurement, sizeof(bpMeasurement));
+      pCharacteristicBP->notify();
+    } else {
+      Serial.println("No client connected, or BLE server not initialized... skipping notification.");
+    }
+    delay(5000);
+  }
+}
+
+void loadAlgomodeParameters() {
+  algomodeInitialiser algoParameters;
+  algoParameters.calibValSys[0] = 120;
+  algoParameters.calibValSys[1] = 122;
+  algoParameters.calibValSys[2] = 125;
+
+  algoParameters.calibValDia[0] = 80;
+  algoParameters.calibValDia[1] = 81;
+  algoParameters.calibValDia[2] = 82;
+
+  algoParameters.spo2CalibCoefA = 1.5958422;
+  algoParameters.spo2CalibCoefB = -34.659664;
+  algoParameters.spo2CalibCoefC = 112.68987;
+
+  MAX32664.loadAlgorithmParameters(&algoParameters);
+}
